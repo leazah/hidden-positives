@@ -1,8 +1,19 @@
 """Retrieval metrics (MRR@k, nDCG@k, Recall@k, MAP@k), bootstrap CIs, and rank-shift analysis.
 
 Notes on conventions:
+- In-memory runs are ranked by list order; duplicate doc_ids keep their first occurrence.
+- nDCG@k uses the exponential gain 2^rel - 1 (trec_eval uses the linear gain rel) with a
+  log2(rank + 1) discount. Labels below ``positive_threshold`` get no gain.
 - AP@k normalizes by min(#relevant, k) (capped AP@k), rather than trec_eval's total #relevant.
-- Duplicate doc_ids in an in-memory run are deduplicated keeping first occurrence.
+- The ideal ranking of nDCG and the denominators of Recall and AP use every positive in the
+  supplied qrels, so these metrics change as more runs are pooled and judged. MRR@k depends only
+  on the labels of the retrieved top-k. The paper does not state the ideal ranking behind its
+  nDCG@10, so only MRR@k is known to follow its protocol exactly.
+- Retrieved documents without a label count as non-relevant; ``ComparisonReport.judged_at_k``
+  reports how much of the top-k was actually judged.
+- Queries without any positive, or missing from the run, score 0 and stay in the average.
+- Confidence intervals are percentile intervals over resampled queries. They collapse to zero
+  width when all per-query differences are equal (always the case for a single query).
 """
 
 from __future__ import annotations
@@ -11,9 +22,10 @@ import math
 import random
 from dataclasses import dataclass
 
-from hidden_positives.io import Qrels, Run
+from hidden_positives.io import Qrels, Run, check_positive_threshold, round_or_none
 
 _VALID_MODES = frozenset({"unified", "union"})
+_TIE_TOL = 1e-12
 
 
 @dataclass(frozen=True)
@@ -56,6 +68,15 @@ class ComparisonReport:
     delta_map: float
     ci95_delta_mrr: tuple[float, float]
     ci95_delta_ndcg: tuple[float, float]
+    retrieved_pairs: int
+    """Number of retrieved top-k (query, document) pairs over the evaluated queries."""
+    judged_pairs: int
+    """Retrieved pairs with an adjusted label or, in union mode, an original positive label."""
+
+    @property
+    def judged_at_k(self) -> float | None:
+        """Judged share of the retrieved top-k pairs (None if nothing was retrieved)."""
+        return self.judged_pairs / self.retrieved_pairs if self.retrieved_pairs else None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -75,6 +96,7 @@ class ComparisonReport:
                 round(self.ci95_delta_ndcg[0], 6),
                 round(self.ci95_delta_ndcg[1], 6),
             ],
+            f"judged@{self.k}": round_or_none(self.judged_at_k),
         }
 
 
@@ -104,13 +126,17 @@ class ModelRankEntry:
 
 @dataclass(frozen=True)
 class RankShiftReport:
-    """Cross-model ranking stability under original vs adjusted labels."""
+    """Cross-model ranking stability under original vs adjusted labels.
+
+    The correlations are None when undefined: fewer than two models, or all models tied
+    under either label set.
+    """
 
     metric: str
     k: int
     mode: str
-    kendall_tau_b: float
-    spearman_rho: float
+    kendall_tau_b: float | None
+    spearman_rho: float | None
     models: list[ModelRankEntry]
 
     def to_dict(self) -> dict[str, object]:
@@ -118,8 +144,8 @@ class RankShiftReport:
             "metric": self.metric,
             "k": self.k,
             "mode": self.mode,
-            "kendall_tau_b": round(self.kendall_tau_b, 6),
-            "spearman_rho": round(self.spearman_rho, 6),
+            "kendall_tau_b": round_or_none(self.kendall_tau_b),
+            "spearman_rho": round_or_none(self.spearman_rho),
             "models": [m.to_dict() for m in self.models],
         }
 
@@ -136,7 +162,34 @@ def merge_qrels_union(original_qrels: Qrels, adjusted_qrels: Qrels) -> Qrels:
     return merged
 
 
-def _dedup_top_k(ranked: list[tuple[str, float]], k: int) -> list[tuple[str, float]]:
+def resolve_evaluation(
+    original_qrels: Qrels,
+    adjusted_qrels: Qrels,
+    *,
+    mode: str = "unified",
+    query_ids: list[str] | None = None,
+) -> tuple[Qrels, list[str]]:
+    """Return the effective adjusted qrels and the query ids to average over.
+
+    By default, ``unified`` evaluates the queries present in both label sets and ``union``
+    evaluates every original query. Raises ValueError when the two sets share no query id,
+    since a paired comparison is then undefined (typically an id-format mismatch).
+    """
+    if mode not in _VALID_MODES:
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'unified' or 'union'")
+    effective = (
+        merge_qrels_union(original_qrels, adjusted_qrels) if mode == "union" else adjusted_qrels
+    )
+    if query_ids is not None:
+        return effective, sorted(set(query_ids))
+    # Test the raw adjusted qrels: the merged ones always contain every original query
+    if not set(original_qrels) & set(adjusted_qrels):
+        raise ValueError("original and adjusted qrels share no query id (check the id format)")
+    return effective, sorted(set(original_qrels) & set(effective))
+
+
+def dedup_top_k(ranked: list[tuple[str, float]], k: int) -> list[tuple[str, float]]:
+    """Return the first k distinct documents of a ranking (k must be >= 1)."""
     seen: set[str] = set()
     out: list[tuple[str, float]] = []
     for did, score in ranked:
@@ -157,11 +210,15 @@ def compute_metrics(
     query_ids: list[str] | None = None,
     positive_threshold: int = 1,
 ) -> MetricsResult:
-    """Compute MRR@k, nDCG@k (binary or graded), Recall@k, and capped MAP@k."""
+    """Compute MRR@k, nDCG@k (binary or graded), Recall@k, and capped MAP@k.
+
+    Averages over ``query_ids`` (duplicates are ignored), by default every query in ``qrels``.
+    """
     if k <= 0:
         raise ValueError("k must be a positive integer")
+    check_positive_threshold(positive_threshold)
 
-    qids = sorted(query_ids) if query_ids is not None else sorted(set(qrels) | set(run))
+    qids = sorted(set(query_ids if query_ids is not None else qrels))
     per_mrr: dict[str, float] = {}
     per_ndcg: dict[str, float] = {}
     per_recall: dict[str, float] = {}
@@ -169,7 +226,7 @@ def compute_metrics(
 
     for qid in qids:
         rel_map = qrels.get(qid, {})
-        ranked = _dedup_top_k(run.get(qid, []), k)
+        ranked = dedup_top_k(run.get(qid, []), k)
         pos_rels = sorted((r for r in rel_map.values() if r >= positive_threshold), reverse=True)
         n_pos = len(pos_rels)
 
@@ -218,6 +275,14 @@ def compute_metrics(
     )
 
 
+def _percentile(sorted_values: list[float], q: float) -> float:
+    """Linearly interpolated quantile, so that lower and upper bounds are symmetric."""
+    pos = q * (len(sorted_values) - 1)
+    lo = math.floor(pos)
+    hi = min(lo + 1, len(sorted_values) - 1)
+    return sorted_values[lo] + (pos - lo) * (sorted_values[hi] - sorted_values[lo])
+
+
 def _paired_bootstrap_ci(
     diffs: list[float],
     *,
@@ -239,9 +304,24 @@ def _paired_bootstrap_ci(
             sample_sum += diffs[rng.randrange(n)]
         means.append(sample_sum / n)
     means.sort()
-    lo = means[int(0.025 * (n_bootstrap - 1))]
-    hi = means[int(0.975 * (n_bootstrap - 1))]
-    return (lo, hi)
+    return (_percentile(means, 0.025), _percentile(means, 0.975))
+
+
+def _count_judged(
+    original_qrels: Qrels, adjusted_qrels: Qrels, run: Run, qids: list[str], k: int, mode: str
+) -> tuple[int, int]:
+    """Count the retrieved top-k pairs, and those among them whose label is known.
+
+    In union mode original positives are known too, but an original 0 the judge never saw is not.
+    """
+    retrieved = judged = 0
+    for qid in qids:
+        adjusted = adjusted_qrels.get(qid, {})
+        original = original_qrels.get(qid, {}) if mode == "union" else {}
+        for did, _score in dedup_top_k(run.get(qid, []), k):
+            retrieved += 1
+            judged += did in adjusted or original.get(did, 0) >= 1
+    return retrieved, judged
 
 
 def compare_label_sets(
@@ -255,18 +335,13 @@ def compare_label_sets(
     n_bootstrap: int = 1000,
     seed: int = 42,
 ) -> ComparisonReport:
-    """Compare retrieval metrics under original vs adjusted relevance labels."""
-    if mode not in _VALID_MODES:
-        raise ValueError(f"Unsupported mode {mode!r}; expected 'unified' or 'union'")
-    effective_adjusted = (
-        merge_qrels_union(original_qrels, adjusted_qrels) if mode == "union" else adjusted_qrels
+    """Compare retrieval metrics under original vs adjusted relevance labels.
+
+    See ``resolve_evaluation`` for the label sets and queries used by each mode.
+    """
+    effective_adjusted, qids = resolve_evaluation(
+        original_qrels, adjusted_qrels, mode=mode, query_ids=query_ids
     )
-    if query_ids is not None:
-        qids = sorted(query_ids)
-    else:
-        # Evaluate on queries judged in the adjusted set (falls back to union if empty)
-        shared = set(original_qrels) & set(effective_adjusted)
-        qids = sorted(shared) if shared else sorted(set(original_qrels) | set(effective_adjusted))
     orig_res = compute_metrics(original_qrels, run, k=k, query_ids=qids)
     adj_res = compute_metrics(effective_adjusted, run, k=k, query_ids=qids)
 
@@ -275,6 +350,7 @@ def compare_label_sets(
     ci_mrr = _paired_bootstrap_ci(mrr_diffs, n_bootstrap=n_bootstrap, seed=seed)
     ci_ndcg = _paired_bootstrap_ci(ndcg_diffs, n_bootstrap=n_bootstrap, seed=seed + 1)
 
+    retrieved, judged = _count_judged(original_qrels, adjusted_qrels, run, qids, k, mode)
     return ComparisonReport(
         k=k,
         mode=mode,
@@ -286,11 +362,16 @@ def compare_label_sets(
         delta_map=adj_res.map_score - orig_res.map_score,
         ci95_delta_mrr=ci_mrr,
         ci95_delta_ndcg=ci_ndcg,
+        retrieved_pairs=retrieved,
+        judged_pairs=judged,
     )
 
 
-def kendall_tau_b(x: list[float], y: list[float], *, tol: float = 1e-12) -> float:
-    """Compute tie-aware Kendall rank correlation coefficient tau-b."""
+def kendall_tau_b(x: list[float], y: list[float], *, tol: float = _TIE_TOL) -> float:
+    """Compute tie-aware Kendall rank correlation tau-b (0.0 when undefined).
+
+    It is undefined for fewer than two items or when either sequence is constant.
+    """
     n = len(x)
     if n != len(y):
         raise ValueError("Input sequences must have equal length")
@@ -319,7 +400,7 @@ def kendall_tau_b(x: list[float], y: list[float], *, tol: float = 1e-12) -> floa
     return (concordant - discordant) / denom
 
 
-def _average_ranks(values: list[float], tol: float = 1e-12) -> list[float]:
+def _average_ranks(values: list[float], tol: float = _TIE_TOL) -> list[float]:
     indexed = sorted(enumerate(values), key=lambda kv: kv[1])
     ranks = [0.0] * len(values)
     i = 0
@@ -334,8 +415,11 @@ def _average_ranks(values: list[float], tol: float = 1e-12) -> list[float]:
     return ranks
 
 
-def spearman_rho(x: list[float], y: list[float], *, tol: float = 1e-12) -> float:
-    """Compute tie-aware Spearman rank correlation coefficient rho."""
+def spearman_rho(x: list[float], y: list[float], *, tol: float = _TIE_TOL) -> float:
+    """Compute tie-aware Spearman rank correlation rho (0.0 when undefined).
+
+    It is undefined for fewer than two items or when either sequence is constant.
+    """
     n = len(x)
     if n != len(y):
         raise ValueError("Input sequences must have equal length")
@@ -365,7 +449,7 @@ def _extract_metric(res: MetricsResult, metric: str) -> float:
     raise ValueError(f"Unknown metric {metric!r}; expected mrr, ndcg, recall, or map")
 
 
-def _competition_ranks(scores: dict[str, float], tol: float = 1e-12) -> dict[str, int]:
+def _competition_ranks(scores: dict[str, float], tol: float = _TIE_TOL) -> dict[str, int]:
     """Assign standard competition ranks (1, 1, 3) so tied models share the same rank."""
     order = sorted(scores, key=lambda m: (-scores[m], m))
     ranks: dict[str, int] = {}
@@ -391,16 +475,9 @@ def analyze_rank_shift(
     """Quantify model ranking changes between original and adjusted relevance labels."""
     if not runs:
         raise ValueError("At least one model run is required")
-    if mode not in _VALID_MODES:
-        raise ValueError(f"Unsupported mode {mode!r}; expected 'unified' or 'union'")
-    effective_adjusted = (
-        merge_qrels_union(original_qrels, adjusted_qrels) if mode == "union" else adjusted_qrels
+    effective_adjusted, qids = resolve_evaluation(
+        original_qrels, adjusted_qrels, mode=mode, query_ids=query_ids
     )
-    if query_ids is not None:
-        qids = sorted(query_ids)
-    else:
-        shared = set(original_qrels) & set(effective_adjusted)
-        qids = sorted(shared) if shared else sorted(set(original_qrels) | set(effective_adjusted))
 
     orig_scores: dict[str, float] = {}
     adj_scores: dict[str, float] = {}
@@ -414,9 +491,12 @@ def analyze_rank_shift(
     adj_rank = _competition_ranks(adj_scores)
     adj_order = sorted(runs, key=lambda m: (-adj_scores[m], m))
 
-    names = sorted(runs)
-    tau = kendall_tau_b([orig_scores[m] for m in names], [adj_scores[m] for m in names])
-    rho = spearman_rho([orig_scores[m] for m in names], [adj_scores[m] for m in names])
+    orig_values = [orig_scores[m] for m in runs]
+    adj_values = [adj_scores[m] for m in runs]
+    # Also covers a single model, whose scores have no spread
+    defined = all(max(v) - min(v) > _TIE_TOL for v in (orig_values, adj_values))
+    tau = kendall_tau_b(orig_values, adj_values) if defined else None
+    rho = spearman_rho(orig_values, adj_values) if defined else None
 
     entries = [
         ModelRankEntry(

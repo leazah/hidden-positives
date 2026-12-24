@@ -3,7 +3,9 @@
 Implements lightweight, deterministic, zero-GPU heuristics to prioritize unlabeled
 retrieved code snippets for human or LLM-as-a-judge review (complementing arXiv:2612.33656).
 Note: The composite heuristic weights and threshold are this package's own CPU heuristics,
-not parameters from arXiv:2612.33656.
+not parameters from arXiv:2612.33656. The retrieval rank prior carries the largest weight, and
+the weight of an unavailable signal (no query text, code that is not valid Python) goes to the
+others, so scores are only comparable between candidates with the same signals available.
 """
 
 from __future__ import annotations
@@ -12,13 +14,19 @@ import ast
 import math
 import re
 import textwrap
+import unicodedata
+import warnings
 from collections import Counter
 from dataclasses import dataclass
 
-from hidden_positives.io import Qrels, Run, TextMap
+from hidden_positives.io import Qrels, Run, TextMap, check_positive_threshold
+from hidden_positives.metrics import dedup_top_k
 
-_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+")
-_CAMEL_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[0-9]|\b)|[A-Z]?[a-z]+|[0-9]+")
+_IDENTIFIER_RE = re.compile(r"[^\W\d]\w*|\d+")
+# The first alternative keeps plural acronyms whole (URLs, IDs)
+_CAMEL_RE = re.compile(
+    r"[A-Z]{2,}s(?![A-Za-z])|[A-Z]+(?=[A-Z][a-z]|[0-9]|\b)|[A-Z]?[a-z]+|[0-9]+|-+"
+)
 
 _STOPWORDS = frozenset(
     {
@@ -63,17 +71,33 @@ _STOPWORDS = frozenset(
 )
 
 
+def _case_shape(char: str) -> str:
+    """Map a non-ASCII character to an ASCII one of the same class for _CAMEL_RE.
+
+    Letters without case (e.g. Chinese) map to "-", which separates them from adjacent words.
+    """
+    if char.isascii():
+        return char
+    if char.isdigit():
+        return "0"
+    if char.isupper():
+        return "A"
+    return "a" if char.islower() else "-"
+
+
 def code_aware_tokenize(text: str, *, remove_stopwords: bool = True) -> list[str]:
-    """Tokenize source code or queries by splitting snake_case and camelCase/PascalCase."""
+    """Tokenize source code or queries by splitting snake_case and camelCase/PascalCase.
+
+    Single ASCII letters are dropped. Text without word separators (e.g. Chinese) gives one token
+    per run of letters; scripts with combining marks (e.g. Hindi, Thai) are split at each mark.
+    """
     tokens: list[str] = []
-    for ident in _IDENTIFIER_RE.findall(text):
+    for ident in _IDENTIFIER_RE.findall(unicodedata.normalize("NFKC", text)):
         for piece in ident.split("_"):
-            if not piece:
-                continue
-            subparts = _CAMEL_RE.findall(piece) or [piece]
-            for sub in subparts:
-                low = sub.lower()
-                if len(low) <= 1 and not low.isdigit():
+            shape = "".join(map(_case_shape, piece))
+            for match in _CAMEL_RE.finditer(shape):
+                low = piece[match.start() : match.end()].lower()
+                if len(low) == 1 and low.isascii() and not low.isdigit():
                     continue
                 if remove_stopwords and low in _STOPWORDS:
                     continue
@@ -84,16 +108,36 @@ def code_aware_tokenize(text: str, *, remove_stopwords: bool = True) -> list[str
 def _strip_docstrings_and_normalize_ast(code: str) -> list[str] | None:
     """Parse Python code into a normalized sequence of AST structural tokens.
 
-    Dedents indented methods, strips leading docstrings, normalizes local variable
-    references to a ``Var`` placeholder, and preserves control flow, operators, and
-    call/attribute structure. Returns None if parsing fails.
+    Dedents indented methods, strips leading docstrings, normalizes variable references and
+    calls to names bound in the snippet to a ``Var`` placeholder, and preserves control flow,
+    operators, call/attribute structure, annotations, and decorators. Returns None if parsing
+    fails or no code is left.
     """
+    code = code.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     try:
-        tree = ast.parse(textwrap.dedent(code))
-    except (SyntaxError, ValueError, RecursionError):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # e.g. invalid escape sequences in the snippet
+            tree = ast.parse(textwrap.dedent(code))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 
+    # Names bound in the snippet. Method names are left out: a bare call inside a method refers to
+    # an outer function or builtin of the same name.
+    bound: set[str] = set()
+    methods: set[ast.AST] = set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            bound.add(node.name)
+            methods.update(node.body)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            first_arg = next(iter(node.args.posonlyargs + node.args.args), None)
+            is_method = first_arg is not None and first_arg.arg in ("self", "cls")
+            if not is_method and node not in methods:
+                bound.add(node.name)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bound.add(node.id)
         if (
             isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
             and node.body
@@ -103,17 +147,27 @@ def _strip_docstrings_and_normalize_ast(code: str) -> list[str] | None:
         ):
             node.body = node.body[1:]
 
-    tokens: list[str] = []
+    if not tree.body:
+        return None
 
-    def visit(node: ast.AST) -> None:
+    # Pre-order traversal with an explicit stack: long expressions nest beyond the recursion limit
+    tokens: list[str] = []
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
         name = type(node).__name__
+        if isinstance(node, (ast.Load, ast.Store, ast.Del)):
+            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            tokens.append(f"{name}:args={len(node.args.args)}")
+            a = node.args
+            n_args = len(a.posonlyargs) + len(a.args) + len(a.kwonlyargs)
+            n_args += (a.vararg is not None) + (a.kwarg is not None)
+            tokens.append(f"{name}:args={n_args}")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Attribute):
                 tokens.append(f"Call:.{node.func.attr}")
             elif isinstance(node.func, ast.Name):
-                tokens.append(f"Call:{node.func.id}")
+                tokens.append("Call:Var" if node.func.id in bound else f"Call:{node.func.id}")
             else:
                 tokens.append("Call:expr")
         elif isinstance(node, ast.Attribute):
@@ -124,14 +178,9 @@ def _strip_docstrings_and_normalize_ast(code: str) -> list[str] | None:
             tokens.append("Var")
         elif isinstance(node, ast.arg):
             tokens.append("Arg")
-        elif isinstance(node, (ast.Load, ast.Store, ast.Del)):
-            return
         else:
             tokens.append(name)
-        for child in ast.iter_child_nodes(node):
-            visit(child)
-
-    visit(tree)
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
     return tokens
 
 
@@ -158,7 +207,11 @@ def _ast_jaccard_from_grams(
 
 
 def ast_structural_similarity(code_a: str, code_b: str, *, ngram_size: int = 3) -> float | None:
-    """Compute Jaccard similarity over normalized Python AST structural n-grams."""
+    """Compute Jaccard similarity over n-grams of the normalized pre-order AST token sequence.
+
+    Variable identity and operand order are ignored (``a - b`` equals ``b - a``). Returns None
+    if either snippet is not valid Python or contains no code.
+    """
     toks_a = _strip_docstrings_and_normalize_ast(code_a)
     toks_b = _strip_docstrings_and_normalize_ast(code_b)
     if toks_a is None or toks_b is None:
@@ -184,7 +237,7 @@ def _tfidf_cosine(
     norm_b = math.sqrt(sum((c * idf.get(t, default_idf)) ** 2 for t, c in tf_b.items()))
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
-    return dot / (norm_a * norm_b)
+    return min(1.0, dot / (norm_a * norm_b))
 
 
 def _query_coverage(
@@ -195,10 +248,11 @@ def _query_coverage(
         return 0.0
     q_unique = set(query_tokens)
     c_unique = set(code_tokens)
-    total_w = sum(idf.get(t, oov_idf) for t in q_unique)
+    # fsum is independent of the (hash-seed dependent) set iteration order
+    total_w = math.fsum(idf.get(t, oov_idf) for t in q_unique)
     if total_w == 0.0:
         return 0.0
-    matched_w = sum(idf.get(t, oov_idf) for t in (q_unique & c_unique))
+    matched_w = math.fsum(idf.get(t, oov_idf) for t in (q_unique & c_unique))
     return matched_w / total_w
 
 
@@ -244,7 +298,14 @@ def detect_hidden_positive_candidates(
     threshold: float = 0.45,
     positive_threshold: int = 1,
 ) -> list[CandidateScore]:
-    """Prioritize top-k non-positive retrieved snippets as candidate hidden positives on CPU."""
+    """Prioritize top-k non-positive retrieved snippets as candidate hidden positives on CPU.
+
+    Retrieved documents and positives missing from ``corpus`` are skipped. Queries without any
+    letter or digit (e.g. ``#####``) are uninformative and never flagged, as in Appendix A.
+    """
+    if k <= 0:
+        raise ValueError("k must be a positive integer")
+    check_positive_threshold(positive_threshold)
     doc_tokens: dict[str, list[str]] = {
         did: code_aware_tokenize(code) for did, code in corpus.items()
     }
@@ -273,11 +334,12 @@ def detect_hidden_positive_candidates(
         pos_ids = [
             did for did, rel in rel_map.items() if rel >= positive_threshold and did in corpus
         ]
-        has_query_text = queries is not None and qid in queries
-        q_tokens = code_aware_tokenize(queries[qid]) if has_query_text else []
-        uninformative_query = has_query_text and not q_tokens
+        query = queries.get(qid) if queries is not None else None
+        has_query = query is not None
+        q_tokens = code_aware_tokenize(query) if query is not None else []
+        uninformative_query = query is not None and not any(ch.isalnum() for ch in query)
 
-        for rank, (did, ret_score) in enumerate(run[qid][:k], start=1):
+        for rank, (did, ret_score) in enumerate(dedup_top_k(run[qid], k), start=1):
             if rel_map.get(did, 0) >= positive_threshold:
                 continue
             if did not in corpus:
@@ -296,18 +358,18 @@ def detect_hidden_positive_candidates(
                 if ast_sim is not None and (best_ast is None or ast_sim > best_ast):
                     best_ast = ast_sim
 
-            q_cov = _query_coverage(q_tokens, cand_tokens, idf, oov_idf) if q_tokens else 0.0
+            q_cov = _query_coverage(q_tokens, cand_tokens, idf, oov_idf)
             rank_prior = 1.0 / math.log2(rank + 1.0)
 
             # Uninformative queries (e.g., '#####') or zero content signal must never flag
             content_signal = best_lex + (best_ast or 0.0) + q_cov
             if uninformative_query or content_signal <= 0.0:
                 combined = 0.0
-            elif best_ast is not None and q_tokens:
+            elif best_ast is not None and has_query:
                 combined = 0.35 * rank_prior + 0.25 * best_lex + 0.15 * best_ast + 0.25 * q_cov
             elif best_ast is not None:
                 combined = 0.40 * rank_prior + 0.35 * best_lex + 0.25 * best_ast
-            elif q_tokens:
+            elif has_query:
                 combined = 0.40 * rank_prior + 0.30 * best_lex + 0.30 * q_cov
             else:
                 combined = 0.50 * rank_prior + 0.50 * best_lex
